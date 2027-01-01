@@ -12,6 +12,7 @@ const AGGREGATION_METADATA = {
   tool_start: { isSpoken: false, displayMode: 'block' as const },
   tool_end:   { isSpoken: false, displayMode: 'block' as const },
   thinking:   { isSpoken: false, displayMode: 'block' as const },
+  muted:      { isSpoken: false, displayMode: 'inline' as const },
   error:      { isSpoken: false, displayMode: 'block' as const },
   info:       { isSpoken: false, displayMode: 'block' as const },
 };

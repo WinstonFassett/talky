@@ -1,21 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useDaemonEvent } from '../lib/daemonEvents';
 
 type SteerMode = 'steer' | 'interrupt';
 
 interface Props {
-  /** Only render when active profile is hermes. */
+  /** Renders only if this profile's backend has a steer/interrupt setting. */
   activeProfile: string;
 }
 
 // Subtle barge-in chip — sits inside the input area.
-// Click to toggle between steer (inject after current tool batch)
-// and interrupt (hard-stop immediately).
+// Click to toggle between steer (talking over a reply silences it; the work
+// carries on and your words steer it) and interrupt (it stops the run too).
 export const SteerModeChip = ({ activeProfile }: Props) => {
   const [mode, setMode] = useState<SteerMode>('steer');
   const [switching, setSwitching] = useState(false);
 
-  const isHermes = activeProfile === 'hermes';
+  const [supported, setSupported] = useState(false);
+
+  useEffect(() => {
+    let stale = false;
+    fetch(`/api/steer-mode?profile=${encodeURIComponent(activeProfile)}`)
+      .then((r) => r.json())
+      .then((d: { mode?: SteerMode; supported?: boolean }) => {
+        if (stale) return;
+        if (d.mode) setMode(d.mode);
+        setSupported(!!d.supported);
+      })
+      .catch(() => { if (!stale) setSupported(false); });
+    return () => { stale = true; };
+  }, [activeProfile]);
 
   useDaemonEvent('init', (data: { steerMode?: SteerMode }) => {
     if (data?.steerMode) setMode(data.steerMode);
@@ -24,7 +37,7 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
     if (data?.mode) setMode(data.mode);
   });
 
-  if (!isHermes) return null;
+  if (!supported) return null;
 
   const toggle = async () => {
     if (switching) return;
@@ -43,12 +56,13 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
 
   const title =
     mode === 'steer'
-      ? 'Barge-in: gently steer mid-response — click to switch to interrupt'
-      : 'Barge-in: cut off immediately — click to switch to steer';
+      ? 'Talking over it silences speech; work continues. Say "stop" to cancel. Click for interrupt.'
+      : 'Talking over it stops the run. Click for steer.';
 
   return (
     <button
       onClick={toggle}
+      data-testid="steer-mode"
       title={title}
       disabled={switching}
       className="font-mono text-[10px] font-semibold tracking-widest uppercase transition-colors px-2 h-[26px] rounded shrink-0"

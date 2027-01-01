@@ -154,7 +154,8 @@ export function TurnProvider({ children }: { children: ReactNode }) {
   const stop = useCallback(() => {
     if (!runningRef.current) return;
     stopped.current = true;
-    client?.sendClientMessage('interrupt');
+    // Cancel, not just silence: a backend that keeps working through a barge-in must stop too.
+    client?.sendClientMessage('interrupt', { cancel: true });
     pending.current = false;
     llm.current = false;
     tts.current = false;
@@ -186,7 +187,9 @@ export function TurnProvider({ children }: { children: ReactNode }) {
   useRTVIClientEvent(RTVIEvent.BotTtsStarted, useCallback(() => set(tts, true), [settle])); // eslint-disable-line react-hooks/exhaustive-deps
   useRTVIClientEvent(RTVIEvent.BotTtsStopped, useCallback(() => set(tts, false), [settle])); // eslint-disable-line react-hooks/exhaustive-deps
   useRTVIClientEvent(RTVIEvent.BotStartedSpeaking, useCallback(() => set(speaking, true), [settle])); // eslint-disable-line react-hooks/exhaustive-deps
-  useRTVIClientEvent(RTVIEvent.BotStoppedSpeaking, useCallback(() => set(speaking, false), [settle])); // eslint-disable-line react-hooks/exhaustive-deps
+  // A barge-in cuts TTS off without a bot-tts-stopped, so silence ends synthesis too; without this
+  // the turn stays "running" until some later reply is spoken (SWE-825).
+  useRTVIClientEvent(RTVIEvent.BotStoppedSpeaking, useCallback(() => { tts.current = false; set(speaking, false); }, [settle])); // eslint-disable-line react-hooks/exhaustive-deps
   // The first token: bot-llm-text arrives as the model produces text, before
   // TTS; bot-output covers backends that only send text through TTS.
   // Only rendered output (bot-output) counts against the "nothing visible" notice.

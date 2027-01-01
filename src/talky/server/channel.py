@@ -358,7 +358,7 @@ class VoiceChannel:
                 create_tts_service_from_config(
                     vp.tts_provider,
                     voice_id=vp.tts_voice,
-                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error"],
+                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error", "muted"],
                 )
                 logger.info(f"VoiceChannel: preloaded TTS model for {vp.tts_provider} ({vp.tts_voice})")
         except Exception as e:  # noqa: BLE001 — never block startup on a preload
@@ -669,10 +669,46 @@ class VoiceChannel:
         try:
             path = self._state_path()
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"active_profile": profile_name}))
+            tmp.write_text(json.dumps({**self._read_state(), "active_profile": profile_name}))
             tmp.replace(path)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: could not persist profile {profile_name!r}: {e}")
+
+    def _read_state(self) -> dict:
+        try:
+            data = json.loads(self._state_path().read_text())
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001 — missing or unreadable: start fresh
+            return {}
+
+    # ── barge-in mode (SWE-825) ─────────────────────────────────────────────
+
+    def steer_mode(self) -> str:
+        """"steer" (talking over a reply only silences it) or "interrupt" (it also stops the run)."""
+        return "interrupt" if self._read_state().get("steer_mode") == "interrupt" else "steer"
+
+    def set_steer_mode(self, mode: str) -> None:
+        path = self._state_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**self._read_state(), "steer_mode": mode}))
+        tmp.replace(path)
+        for svc in self._llm_services.values():
+            if hasattr(svc, "set_steer_mode"):
+                svc.set_steer_mode(mode)
+
+    def steer_mode_supported(self, profile_name: Optional[str] = None) -> bool:
+        """Does the profile's Backend (default: the active one) have a steer/interrupt setting?"""
+        from talky.shared.profile_manager import get_profile_manager
+
+        backend = self._backend_of(profile_name or self._active_profile)
+        entry = get_profile_manager().get_llm_backend(backend) if backend else None
+        if entry is None:
+            return False
+        try:
+            module, _, cls = entry.service_class.rpartition(".")
+            return hasattr(getattr(importlib.import_module(module), cls), "set_steer_mode")
+        except Exception:  # noqa: BLE001 — optional SDK not installed
+            return False
 
     def _load_persisted_profile(self) -> Optional[str]:
         """The persisted Talky profile if it still exists, else None.
@@ -848,7 +884,10 @@ class VoiceChannel:
             )
             return None
         try:
-            return _instantiate_llm_backend(pm, backend_name, resume=resume)
+            svc = _instantiate_llm_backend(pm, backend_name, resume=resume)
+            if hasattr(svc, "set_steer_mode"):
+                svc.set_steer_mode(self.steer_mode())
+            return svc
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: skipping backend {backend_name!r}: {e}")
             self._backend_status[backend_name] = {
@@ -1278,6 +1317,21 @@ class VoiceChannel:
         # Let the frame actually play out before the caller tears anything
         # down. Duration of the cue plus a small buffer for transport latency.
         await asyncio.sleep(cue_duration_s() + 0.1)
+
+    @staticmethod
+    def _backend_of(profile_name: Optional[str]) -> Optional[str]:
+        from talky.shared.profile_manager import get_profile_manager
+
+        tp = get_profile_manager().get_talky_profile(profile_name) if profile_name else None
+        return (tp.llm_backend if tp and tp.llm_backend else None) or profile_name
+
+    async def stop_work(self) -> None:
+        """The user asked to cancel, not just silence: stop the Backend's run if it can outlive a barge-in."""
+        # Only the Backend being talked to: work left running on another one was not what they meant.
+        backend = self._backend_of(self._active_profile)
+        stop = getattr(self._llm_services.get(backend) if backend else None, "stop_work", None)
+        if callable(stop):
+            await stop()
 
     async def interrupt(self) -> bool:
         """Cancel in-flight/queued TTS without disconnecting.
@@ -2164,6 +2218,11 @@ class VoiceChannel:
                     msg_type = message.get("type")
             if msg_type == "interrupt":
                 logger.info("VoiceChannel: interrupt requested via app-message")
+                detail = data.get("d") if isinstance(data, dict) else None
+                if isinstance(detail, dict) and detail.get("cancel"):
+                    # Stop first, so an interrupt-mode barge-in can't let a queued run start in between;
+                    # but don't keep talking while a slow T3 answers.
+                    await asyncio.wait({asyncio.create_task(self.stop_work())}, timeout=1.0)
                 await self.interrupt()
 
         @transport.event_handler("on_client_disconnected")
