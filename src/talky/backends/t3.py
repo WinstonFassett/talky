@@ -147,9 +147,11 @@ def _working_earcon(rate: int = CUE_RATE) -> bytes:
 class _Turn:
     """Where one turn's messages go; follow-ups spoken during it are sent to the same thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, target: Optional[str] = None) -> None:
         self.sent = asyncio.Event()  # the first message has reached T3 (or never will)
         self.thread_id: Optional[str] = None
+        self.target = target  # the thread bound when it was said; None launches one
+        self.left = False  # the chat was left: deliver, never speak, touch nothing newer
 
 
 class T3LLMService(HistoryPreambleMixin, LLMService):
@@ -242,7 +244,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         # ``_run_turn`` interrupts the run the send creates right after it completes.
         self._dispatched = False
         self._barge_pending = False
-        self._abandoned = False  # the chat was left before the send finished: mute, leave the run alone
         self._watch_enabled = False  # set by start(): the watcher lives with a started service
         self._watch_task: Optional[asyncio.Task] = None
         self._watch_dirty = asyncio.Event()
@@ -250,6 +251,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
 
     def set_resume(self, thread_id: Optional[str]) -> None:
         if thread_id != self._thread_id:
+            self.abandon_turn()
             self._stop_watch()
             self._handled.clear()
             self._muted.clear()
@@ -313,8 +315,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 return p["id"]
         raise RuntimeError("no project_id configured and no scratch project found")
 
-    async def _dispatch(self, text: str) -> tuple[str, set[str]]:
-        """Send ``text`` to the bound thread (or launch it); returns ``(thread_id, known_runs)``.
+    async def _dispatch(self, text: str, turn: _Turn) -> tuple[str, set[str]]:
+        """Send ``text`` to the thread it was said in (or launch one); returns ``(thread_id, known_runs)``.
 
         This is the one part of a turn that must never be cancelled by a barge-in:
         once the user's words leave Talky they are the only copy of the turn that
@@ -322,7 +324,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         socket surfaces as an error instead of hanging the queue.
         """
         assert self._client is not None
-        if self._thread_id is None:
+        target = turn.target
+        if target is None:
             res = await self._client.launch_thread(
                 project_id=await self._scratch_project(),
                 title=f"Talky {uuid.uuid4().hex[:6]}",
@@ -331,15 +334,15 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 model=self._model,
                 runtime_mode=self._runtime_mode,
             )
-            self._thread_id = res["threadId"]
-            return self._thread_id, set()
-        before = await self._client.thread_projection(self._thread_id)
+            if not turn.left:
+                self._thread_id = res["threadId"]
+            return res["threadId"], set()
+        before = await self._client.thread_projection(target)
         # Skip runs already read; an unfinished one nobody read yet (a wakeup reply) is read here too.
         known = self._handled | {r["id"] for r in before["runs"] if r["status"] in _TERMINAL}
-        thread_id = self._thread_id
         async with self._send_lock:
-            self._remember_sent(await self._client.send_message(thread_id, text))
-        return thread_id, known
+            self._remember_sent(await self._client.send_message(target, text))
+        return target, known
 
     def _remember_sent(self, result) -> None:  # noqa: ANN001
         if result and result.get("messageId"):
@@ -358,19 +361,18 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 await self._emit_backend_error(str(e))
                 return
             try:
-                thread_id, known_runs = await asyncio.wait_for(self._dispatch(text), timeout=self._dispatch_timeout)
+                thread_id, known_runs = await asyncio.wait_for(self._dispatch(text, turn), timeout=self._dispatch_timeout)
             except asyncio.TimeoutError:
                 logger.error("t3: turn dispatch timed out — dropping the socket so the next RPC reconnects")
                 await c.reset_socket()
                 await self._emit_backend_error("T3 dispatch timed out; the message may not have been sent — say it again")
                 return
-            self._dispatched = True
             turn.thread_id = thread_id  # not self._thread_id: the chat may have been switched meanwhile
             turn.sent.set()
-            if self._abandoned:
-                self._abandoned = False
+            if turn.left:  # delivered; say nothing, and touch no state of whatever came after
                 await self._mute_dispatch_runs(thread_id)
                 return
+            self._dispatched = True
             if self._barge_pending:
                 # A barge-in landed while the message was still being sent (SWE-729):
                 # it reached T3, but the user has moved on — stop the run it created
@@ -411,9 +413,10 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             await self._emit_backend_error(f"T3 turn failed: {e or type(e).__name__}")
         finally:
             turn.sent.set()
-            if self._cue_task:
-                self._cue_task.cancel()
-            await self._close_reply()
+            if self._turn is turn:  # else the cue and the open reply belong to a newer turn
+                if self._cue_task:
+                    self._cue_task.cancel()
+                await self._close_reply()
 
     async def _open_reply(self) -> None:
         if not self._reply_open:
@@ -637,22 +640,31 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             await self.push_frame(AggregatedTextFrame(text="⏳ still working…", aggregated_by="info"))
 
     def abandon_turn(self) -> None:
-        """Stop reading the current turn's reply (the call was rebound to another chat, WIN-582).
+        """Let go of the current turn (the call was rebound to another chat, WIN-582).
 
         Unlike an ``InterruptionFrame`` this leaves T3's own run alone: the user only left the chat.
         A turn whose message has not reached T3 yet is not cancelled — it is delivered to
-        the thread it was said in, and its reply is muted (SWE-729).
+        the thread it was said in, unheard (SWE-729). Either way the next words start a new turn.
         """
         self._queued.clear()
         if self._watch_open:  # mute the watcher reply too; the watcher itself follows set_resume()
             self._handled |= self._watch_open
             self._watch_open.clear()
             asyncio.ensure_future(self.push_frame(LLMFullResponseEndFrame()))
-        if self._turn_task and not self._turn_task.done():
-            if self._dispatched:
-                self._turn_task.cancel()
-            else:
-                self._abandoned = True
+        task, self._turn_task = self._turn_task, None
+        if not task or task.done():
+            return
+        self._turn.left = True
+        if self._cue_task:
+            self._cue_task.cancel()
+        if self._reply_open:
+            self._reply_open = False
+            asyncio.ensure_future(self.push_frame(LLMFullResponseEndFrame()))
+        if self._dispatched:
+            task.cancel()
+        else:
+            self._tasks.add(task)  # shutdown still cancels it
+            task.add_done_callback(self._tasks.discard)
 
     def _turn_finished(self, task: asyncio.Task) -> None:
         """Serialize turns: run the next queued one only after the previous poll loop is done."""
@@ -671,8 +683,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             asyncio.ensure_future(self.push_frame(LLMFullResponseEndFrame()))
         self._dispatched = False
         self._barge_pending = False
-        self._abandoned = False
-        self._turn = _Turn()
+        self._turn = _Turn(target=self._thread_id)
         self._turn_task = asyncio.create_task(self._run_turn(text))
         # A task cancelled before its first step runs no ``finally``: release anyone waiting here too.
         self._turn_task.add_done_callback(lambda _, turn=self._turn: turn.sent.set())
@@ -698,9 +709,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
 
     def set_steer_mode(self, mode: Literal["steer", "interrupt"]) -> None:
         self._steer_mode = mode
-
-    def get_steer_mode(self) -> Literal["steer", "interrupt"]:
-        return self._steer_mode
 
     def _spawn(self, coro) -> None:  # noqa: ANN001
         task = asyncio.create_task(coro)
@@ -752,7 +760,9 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         self._announced.clear()  # still blocked after you speak? say so again
         try:
             await turn.sent.wait()
-            thread_id = turn.thread_id or self._thread_id
+            thread_id = turn.thread_id or (None if turn.left else self._thread_id)
+            if turn.left and not thread_id:
+                raise RuntimeError("the chat it was said in never started")
             if not self._client or not thread_id:
                 # The first send failed, so there is no thread yet: this runs as its own turn.
                 if self._turn_running():
@@ -776,7 +786,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
     async def stop_work(self) -> Literal["stopped", "nothing", "failed"]:
         """Explicit stop of the bound thread's work."""
         turn = self._turn
-        if self._turn_running():
+        task = self._turn_task if self._turn_running() else None  # not one started while we wait
+        if task:
             await turn.sent.wait()
         thread_id = self._thread_id
         if not self._client or not thread_id:
@@ -791,19 +802,24 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 ]
                 if not active and not ours:
                     return "nothing"
+                uncancelled = None
                 for run_id in ours:  # first: an interrupted run must not hand over to one of these
-                    await self._client.cancel_queued(thread_id, run_id)
+                    try:
+                        await self._client.cancel_queued(thread_id, run_id)
+                    except Exception as e:  # noqa: BLE001 — still interrupt the active run
+                        uncancelled = e
                 if active:
                     await self._client.interrupt(thread_id, hold_queue=True)
+                elif uncancelled:
+                    raise uncancelled
         except Exception as e:  # noqa: BLE001
             logger.error(f"t3 stop failed: {e!r}")
             await self._emit_backend_error("T3 did not stop — stop it in the T3 app")
             return "failed"
         self._handled |= active | set(ours)
         self._queued.clear()
-        if self._turn_running():
-            assert self._turn_task is not None
-            self._turn_task.cancel()
+        if task:
+            task.cancel()
         if self._watch_open:
             self._watch_open.clear()
             await self.push_frame(LLMFullResponseEndFrame())

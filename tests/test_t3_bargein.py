@@ -90,6 +90,9 @@ class Thread:
     async def cancel_queued(self, thread_id, run_id):
         self.cancelled.append(run_id)
 
+    async def close(self):
+        pass
+
 
 async def _service(mode: str = "steer"):
     thread = Thread()
@@ -334,6 +337,57 @@ async def test_a_follow_up_stays_in_its_thread_when_the_chat_is_switched():
     gate.set()
     await asyncio.sleep(0.5)
     assert to == ["t-x", "t-x"]
+
+
+def _two_threads(thread):
+    """Record which thread each message goes to; a launch makes "t-new". ``gate`` holds the first."""
+    send, to, gate = thread.send_message, [], asyncio.Event()
+
+    async def record(thread_id, text):
+        to.append((thread_id, text))
+        if len(to) == 1:
+            await gate.wait()
+        return await send(thread_id, text)
+
+    async def launch_thread(*, text, **_):
+        await record("t-new", text)
+        return {"threadId": "t-new"}
+
+    thread.send_message = record
+    thread.launch_thread = launch_thread
+    return to, gate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False])
+@pytest.mark.parametrize("chat", ["t-other", None])
+async def test_words_said_after_leaving_a_chat_go_to_the_new_one(delivered, chat):
+    svc, thread, _ = await _service()
+    svc._project_id = "p"
+    to, gate = _two_threads(thread)
+    if delivered:
+        gate.set()
+    await _say_to(svc, "old")
+    svc.set_resume(chat)
+    await _say_to(svc, "new")
+    gate.set()
+    await _tick()
+    assert sorted(to) == sorted([("t-x", "old"), (chat or "t-new", "new")])
+    assert svc._thread_id == (chat or "t-new")
+    await svc._shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_new_chat_is_not_bound_to_the_thread_still_launching():
+    svc, thread, frames = await _service()
+    svc._thread_id, svc._project_id = None, "p"
+    _, gate = _two_threads(thread)
+    await _say_to(svc, "old")
+    svc.set_resume(None)
+    svc.abandon_turn()  # what "New chat" does when nothing is bound yet
+    gate.set()
+    await asyncio.sleep(0.5)
+    assert svc._thread_id is None and thread.sent == ["old"] and frames == []
 
 
 @pytest.mark.parametrize(

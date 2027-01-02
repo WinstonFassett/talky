@@ -1563,6 +1563,10 @@ class VoiceChannel:
             live_svc = self._llm_services.get(self._convo_session.backend)
             if live_svc is not None and getattr(live_svc, "live_attach", False) and callable(getattr(live_svc, "set_resume", None)):
                 live_svc.set_resume(None)
+                # Also when nothing was bound yet: a first message may still be launching its thread.
+                abandon = getattr(live_svc, "abandon_turn", None)
+                if callable(abandon):
+                    abandon()
             # Backends that bind a session inside their bridge (Claude, Hermes; WIN-584) expose new_session().
             elif live_svc is not None and callable(getattr(live_svc, "new_session", None)):
                 live_svc.new_session()
@@ -1721,9 +1725,12 @@ class VoiceChannel:
                 # session (or none, so the next message starts a fresh one) and drop any
                 # queued preamble that was meant for the previous session.
                 native = plan["native_session_id"]
-                live_svc.set_resume(native)
-                if callable(getattr(live_svc, "set_history", None)):
-                    live_svc.set_history([] if native else plan["turns"])
+                # Re-opening the chat already in the call, before its thread id was saved,
+                # must not unbind it: that drops the reply and launches a second thread.
+                if native or plan["convo_id"] != self._convo_session.convo_id:
+                    live_svc.set_resume(native)
+                    if callable(getattr(live_svc, "set_history", None)):
+                        live_svc.set_history([] if native else plan["turns"])
             else:
                 self._apply_replay(live_svc, {**plan, "replay": True})
             self._leave_current_convo(plan["convo_id"])

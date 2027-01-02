@@ -78,7 +78,8 @@ async def test_resume_attaches_to_existing_thread_and_sends():
     client = FakeClient()
     svc._client = client  # type: ignore[assignment]
     frames = await _collect(svc)
-    await svc._run_turn("follow up")
+    svc._start_turn("follow up")
+    await svc._turn_task
     assert client.sent == ["follow up"] and client.launched == []
     assert svc._session_id == "t-existing"
     assert isinstance(frames[-1], LLMFullResponseEndFrame)
@@ -647,7 +648,8 @@ async def test_dispatch_timeout_resets_the_socket_and_reports():
         errors.append(message)
 
     svc._emit_backend_error = record_error  # type: ignore[method-assign]
-    await svc._run_turn("hi")
+    svc._start_turn("hi")
+    await svc._turn_task
     assert client.reset
     assert errors and "timed out" in errors[0]
     assert client.sent == []  # the send never completed; the user is told to repeat

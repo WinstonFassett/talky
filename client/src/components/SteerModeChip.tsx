@@ -56,7 +56,7 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
 
   const title =
     mode === 'steer'
-      ? 'Talking over it silences speech; work continues. Say "stop" to cancel. Click for interrupt.'
+      ? 'Talking over it silences speech; the work continues. Click for interrupt.'
       : 'Talking over it stops the run. Click for steer.';
 
   return (
