@@ -49,6 +49,7 @@ const AGGREGATION_METADATA: Record<string, AggregationMetadata> = {
   tool_end: { isSpoken: false, displayMode: 'block' as const },
   error: { isSpoken: false, displayMode: 'block' as const },
   info: { isSpoken: false, displayMode: 'block' as const },
+  muted: { isSpoken: false, displayMode: 'inline' as const },
 };
 
 const PAGE = 100;

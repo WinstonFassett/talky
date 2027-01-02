@@ -358,7 +358,7 @@ class VoiceChannel:
                 create_tts_service_from_config(
                     vp.tts_provider,
                     voice_id=vp.tts_voice,
-                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error"],
+                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error", "muted"],
                 )
                 logger.info(f"VoiceChannel: preloaded TTS model for {vp.tts_provider} ({vp.tts_voice})")
         except Exception as e:  # noqa: BLE001 — never block startup on a preload
@@ -1528,6 +1528,8 @@ class VoiceChannel:
         """Make the next turn start a fresh convo instead of continuing one."""
         self._pending_resume = None
         if self._convo_session is not None:
+            if self._assistant_sink is not None:
+                self._assistant_sink.fence()  # what was being said belongs to the chat being left
             self._convo_session.start_fresh()
             # A live-attachable backend (T3) keeps its native session id across start_fresh();
             # clear it so the next turn launches a new session instead of reusing the old one.

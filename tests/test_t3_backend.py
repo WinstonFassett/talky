@@ -479,7 +479,7 @@ async def _push(client, projection):
 
 
 def _texts(frames):
-    return "".join(f.text for f in frames if isinstance(f, TextFrame))
+    return "".join(f.text for f in frames if type(f) is TextFrame)  # not the shown-only subclass
 
 
 @pytest.mark.asyncio

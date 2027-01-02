@@ -37,7 +37,8 @@ state, so a run is never spoken twice, and a turn that runs out of time is finis
 Barge-in and stopping (SWE-825)
 -------------------------------
 ``InterruptionFrame`` means "stop talking". In ``steer`` mode (default) the run carries on: the rest
-of the messages being read is not spoken, later messages are, and what the user says next is sent at
+of the messages being read is shown but not spoken (``aggregated_by="muted"``), later messages are
+spoken, and what the user says next is sent at
 once so T3 steers (or queues) it. Nothing is emitted while the user is still speaking. In ``interrupt``
 mode the run Talky started is interrupted when the words arrive, never on sound alone, and they start a
 new one.
@@ -203,7 +204,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         self._tasks: set[asyncio.Task] = set()  # follow-up sends and stops; never cancelled by a barge-in
         self._sent_ids: set[str] = set()  # message ids Talky sent, so a stop only unqueues its own
         self._own_runs: set[str] = set()  # runs a turn has read (they were caused by what was said)
-        self._muted: set[str] = set()  # message ids talked over: no longer spoken
+        self._muted: set[str] = set()  # message ids talked over: shown, no longer spoken
         self._speaking_since: Optional[float] = None  # the user is talking: emit nothing
         self._reply_open = False  # a turn's response is open
         self._cue_task: Optional[asyncio.Task] = None
@@ -449,15 +450,16 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 continue
             sent = self._emitted.get(m["id"], 0)
             if len(m["text"]) > sent:
-                thinking = _is_thinking_message(m)
-                if thinking or m["id"] not in self._muted:
-                    await open_response()
-                    if thinking:
-                        # SWE-749: T3 types later thinking blocks as assistant messages;
-                        # surface as thinking so the TTS skips them and the client shows them.
-                        await self.push_frame(AggregatedTextFrame(text=m["text"][sent:], aggregated_by="thinking"))
-                    else:
-                        await self.push_frame(TextFrame(m["text"][sent:]))
+                await open_response()
+                if m["id"] in self._muted and not _is_thinking_message(m):
+                    # Talked over: keep it readable, say no more of it.
+                    await self.push_frame(AggregatedTextFrame(text=m["text"][sent:], aggregated_by="muted"))
+                elif _is_thinking_message(m):
+                    # SWE-749: T3 types later thinking blocks as assistant messages;
+                    # surface as thinking so the TTS skips them and the client shows them.
+                    await self.push_frame(AggregatedTextFrame(text=m["text"][sent:], aggregated_by="thinking"))
+                else:
+                    await self.push_frame(TextFrame(m["text"][sent:]))
                 self._emitted[m["id"]] = len(m["text"])
 
     # --- Thread watcher (WIN-605) ---

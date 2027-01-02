@@ -10,6 +10,7 @@ import asyncio
 
 import pytest
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -121,7 +122,11 @@ async def _say_to(svc, text):
 
 
 def _spoken(frames):
-    return "".join(f.text for f in frames if isinstance(f, TextFrame))
+    return "".join(f.text for f in frames if type(f) is TextFrame)  # not the shown-only subclass
+
+
+def _shown_unspoken(frames):
+    return "".join(f.text for f in frames if isinstance(f, AggregatedTextFrame) and f.aggregated_by == "muted")
 
 
 async def _done(svc, thread):
@@ -146,6 +151,7 @@ async def test_talking_over_a_reply_silences_it_and_leaves_the_run_going():
     assert thread.interrupted == 0 and thread.stopped == 0
     assert thread.runs[0]["status"] == "running"
     assert _spoken(frames) == "First part. Done with the tests."
+    assert _shown_unspoken(frames) == "Second part. "
     await _done(svc, thread)
     assert isinstance(frames[-1], LLMFullResponseEndFrame)
     # every response that was opened got closed
