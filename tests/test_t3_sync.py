@@ -189,3 +189,11 @@ def test_compacted_thread_skips_messages_no_newer_than_tail(tmp_path, t3):
     t3.messages = [_m("user", "something else")]  # default createdAt is far in the past
     assert asyncio.run(t3_threads.sync_convo(store, rec.id)) == 0
     assert _turns(store, rec) == [("user", "local only")]
+
+
+def test_user_turn_t3_stamped_later_is_not_appended_twice(tmp_path, t3):
+    """A sync before the reply lands: T3's last message is the stored turn, stamped after Talky's copy."""
+    store, rec = _linked(tmp_path, ("user", "what is the weather"))
+    t3.messages = [_m("user", "what is the weather", _future(datetime.now(timezone.utc)))]
+    assert asyncio.run(t3_threads.sync_convo(store, rec.id)) == 0
+    assert _turns(store, rec) == [("user", "what is the weather")]
