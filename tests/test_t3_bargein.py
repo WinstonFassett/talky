@@ -221,6 +221,7 @@ async def test_saying_stop_cancels_the_work_and_says_so(mode):
     await _say_to(svc, "Stop.")
     assert thread.runs[0]["status"] == "interrupted"
     assert thread.sent == ["go"]  # "Stop." is a command, not a prompt
+    assert (thread.stopped, thread.interrupted) == (1, 0)  # T3's own Stop, in either mode
     assert _spoken(frames) == "Stopped."
     assert not svc._turn_running()
 
@@ -264,15 +265,6 @@ async def test_interrupt_mode_acts_on_words_never_on_sound_alone():
 
 
 @pytest.mark.asyncio
-async def test_stop_in_interrupt_mode_is_a_real_stop():
-    svc, thread, _ = await _service("interrupt")
-    await _say_to(svc, "go")
-    await _hear(svc, InterruptionFrame())
-    await _say_to(svc, "stop")
-    assert (thread.stopped, thread.interrupted, thread.sent) == (1, 0, ["go"])
-
-
-@pytest.mark.asyncio
 async def test_new_words_in_interrupt_mode_wait_for_the_first_send_then_cut_it():
     svc, thread, frames = await _service("interrupt")
     to, gate = _two_threads(thread)
@@ -283,7 +275,41 @@ async def test_new_words_in_interrupt_mode_wait_for_the_first_send_then_cut_it()
     gate.set()
     await asyncio.sleep(0.2)
     assert thread.sent == ["one", "two"] and thread.interrupted == 1
+    assert "r1" in svc._handled  # cut before it was ever read: still not spoken later
     assert [r["status"] for r in thread.runs] == ["interrupted", "running"]
+    await _done(svc, thread)
+
+
+@pytest.mark.asyncio
+async def test_two_corrections_during_a_slow_send_both_replace_the_first_request():
+    svc, thread, _ = await _service("interrupt")
+    to, gate = _two_threads(thread)
+    await _say_to(svc, "one")
+    await _say_to(svc, "two")
+    await _say_to(svc, "three")
+    gate.set()
+    await asyncio.sleep(0.2)
+    assert thread.sent == ["one", "two three"]
+    assert [r["status"] for r in thread.runs] == ["interrupted", "running"]
+    await _done(svc, thread)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_interrupt_does_not_swallow_the_reply():
+    svc, thread, frames = await _service("interrupt")
+
+    async def refuse(thread_id, *, hold_queue=False):
+        raise RuntimeError("Run r1 is not interruptible")
+
+    thread.interrupt = refuse  # type: ignore[method-assign]
+    await _say_to(svc, "one")
+    await _say_to(svc, "two")
+    thread.say("a1", "Still the first answer.")
+    await _tick()
+    assert _spoken(frames) == "Still the first answer."
+    thread.finish()
+    await _tick()
+    assert thread.sent == ["one", "two"]
     await _done(svc, thread)
 
 
@@ -388,7 +414,6 @@ async def test_a_follow_up_stays_in_its_thread_when_the_chat_is_switched():
     await _say_to(svc, "one")
     await _say_to(svc, "two")
     svc.set_resume("t-other")
-    svc.abandon_turn()
     gate.set()
     await asyncio.sleep(0.5)
     assert to == ["t-x", "t-x"]

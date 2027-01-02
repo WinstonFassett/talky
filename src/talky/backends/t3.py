@@ -337,6 +337,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             before = await self._client.thread_projection(target)
             # Skip runs already read; an unfinished one nobody read yet (a wakeup reply) is read here too.
             known = self._handled | {r["id"] for r in before["runs"] if r["status"] in _TERMINAL}
+            if self._steer_mode == "interrupt":  # finished before these words: never read it after the answer
+                self._handled |= known
             self._remember_sent(await self._client.send_message(target, text))
         return target, known
 
@@ -399,7 +401,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             logger.error(f"t3 turn failed: {e}", exc_info=True)
             await self._emit_backend_error(f"T3 turn failed: {e or type(e).__name__}")
         finally:
-            turn.sent.set()
             if self._turn is turn:  # else the cue and the open reply belong to a newer turn
                 if self._cue_task:
                     self._cue_task.cancel()
@@ -421,12 +422,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         return since is not None and asyncio.get_running_loop().time() - since < MAX_HOLD
 
     async def _mute_dispatch_runs(self, thread_id: str) -> None:
-        """Mark the run(s) the just-sent message created as handled, so nothing speaks their reply.
-
-        Called after a barge-in interrupted the dispatch: the message reached T3, but
-        the user has moved on and the reply must not play (SWE-729). The run id is only
-        known once T3 materialises it, so poll briefly. The watcher defers to a running
-        turn, so it cannot read the run before we mark it.
+        """The chat was left while this message was being sent: mark the run it created as handled,
+        so nothing speaks its reply. T3 takes a moment to create the run, so poll briefly.
         """
         assert self._client is not None
         c = self._client
@@ -716,17 +713,18 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         """
         if task:
             await turn.sent.wait()  # never cancel a send: that loses what was said (SWE-729)
-            if turn is not self._turn or turn.left or task.done():
+            if turn.left or task.done():
                 return  # it ended by itself, or the chat was left
         thread_id = turn.thread_id if task else self._thread_id
         if not self._client or not thread_id:
             return
-        if task:
-            task.cancel()  # before the interrupt: the rest of that reply must not be spoken
         try:
-            async with self._send_lock:  # taken before the next turn can reach its send
-                self._handled |= self._own_runs
+            async with self._send_lock:  # the next turn cannot send until this is done
                 await self._client.interrupt(thread_id)
+                # Only once T3 has agreed: a run it refused to stop must still be read.
+                self._handled |= self._own_runs
+                if task:
+                    task.cancel()
         except Exception as e:  # noqa: BLE001
             logger.error(f"t3 interrupt failed: {e!r}")
             await self._emit_backend_error("T3 did not stop — stop it in the T3 app")
@@ -752,8 +750,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 self._remember_sent(
                     await asyncio.wait_for(self._client.send_message(thread_id, text), self._dispatch_timeout)
                 )
-        except asyncio.CancelledError:
-            raise
         except Exception as e:  # noqa: BLE001
             logger.error(f"t3: follow-up not sent: {e!r}")
             await self._emit_backend_error("T3 did not take that message — say it again")
@@ -830,6 +826,8 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         elif self._steer_mode == "steer":
             self._spawn(self._steer(text, self._turn))
         else:
+            if self._queued:  # one message: the later words must not wait behind the ones they correct
+                text = f"{self._queued.pop()} {text}"
             self._queued.append(text)  # one poll loop at a time: run after the current reply
             logger.info(f"t3: turn queued behind a running one ({len(self._queued)} waiting)")
 
