@@ -245,17 +245,72 @@ async def test_stop_drops_what_talky_queued_but_not_messages_queued_elsewhere():
 
 
 @pytest.mark.asyncio
-async def test_interrupt_mode_still_stops_the_run():
+async def test_interrupt_mode_acts_on_words_never_on_sound_alone():
     svc, thread, _ = await _service("interrupt")
     await _say_to(svc, "go")
     thread.say("a1", "Working on it. ")
     await _tick()
-    await _hear(svc, InterruptionFrame())
-    assert thread.interrupted == 1 and thread.runs[0]["status"] == "interrupted"
+    await _hear(svc, InterruptionFrame())  # a cough
+    await _say_to(svc, "Mm-hm.")
+    await _say_to(svc, "stop talking")
+    assert thread.interrupted == 0 and thread.stopped == 0 and thread.sent == ["go"]
     await _say_to(svc, "do something else")
+    assert thread.interrupted == 1 and thread.sent == ["go", "do something else"]
+    assert [r["status"] for r in thread.runs] == ["interrupted", "running"]
     await _done(svc, thread)
+    await _say_to(svc, "and then this")
+    assert thread.interrupted == 1  # nothing of ours left to interrupt
+    await _done(svc, thread)
+
+
+@pytest.mark.asyncio
+async def test_stop_in_interrupt_mode_is_a_real_stop():
+    svc, thread, _ = await _service("interrupt")
+    await _say_to(svc, "go")
     await _hear(svc, InterruptionFrame())
-    assert thread.interrupted == 1  # nothing left of ours to stop
+    await _say_to(svc, "stop")
+    assert (thread.stopped, thread.interrupted, thread.sent) == (1, 0, ["go"])
+
+
+@pytest.mark.asyncio
+async def test_new_words_in_interrupt_mode_wait_for_the_first_send_then_cut_it():
+    svc, thread, frames = await _service("interrupt")
+    to, gate = _two_threads(thread)
+    await _say_to(svc, "one")
+    await _hear(svc, InterruptionFrame())
+    await _say_to(svc, "two")
+    assert thread.interrupted == 0  # "one" has not reached T3 yet
+    gate.set()
+    await asyncio.sleep(0.2)
+    assert thread.sent == ["one", "two"] and thread.interrupted == 1
+    assert [r["status"] for r in thread.runs] == ["interrupted", "running"]
+    await _done(svc, thread)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_does_not_follow_you_into_the_chat_you_switch_to():
+    svc, thread, frames = await _service()
+    stopped: list[str] = []
+    gate = asyncio.Event()
+    send, interrupt = thread.send_message, thread.interrupt
+
+    async def slow(thread_id, text):
+        await gate.wait()
+        return await send(thread_id, text)
+
+    async def record(thread_id, *, hold_queue=False):
+        stopped.append(thread_id)
+        await interrupt(thread_id, hold_queue=hold_queue)
+
+    thread.send_message, thread.interrupt = slow, record  # type: ignore[method-assign]
+    await _say_to(svc, "go")
+    await _say_to(svc, "stop")  # still sending
+    svc.set_resume("t-other")
+    gate.set()
+    await asyncio.sleep(0.5)
+    assert stopped == ["t-x"]
+    assert _spoken(frames) == "" and thread.sent == ["go"]
+    await svc._shutdown()
 
 
 @pytest.mark.asyncio
@@ -407,6 +462,12 @@ async def test_a_new_chat_is_not_bound_to_the_thread_still_launching():
         ("Hmm...", "hum"),
         ("uh, no", "message"),
         ("yes", "message"),
+        ("Stop. Stop. Stop.", "stop_work"),
+        ("No, stop.", "stop_work"),
+        ("Stop 2", "message"),
+        ("Cancel #3", "message"),
+        ("stop \u4e8c", "message"),
+        ("stop 2 2", "message"),
         ("okay", "message"),
     ],
 )

@@ -1557,6 +1557,8 @@ class VoiceChannel:
         """Make the next turn start a fresh convo instead of continuing one."""
         self._pending_resume = None
         if self._convo_session is not None:
+            if self._assistant_sink is not None:
+                self._assistant_sink.fence()  # what was being said belongs to the chat being left
             self._convo_session.start_fresh()
             # A live-attachable backend (T3) keeps its native session id across start_fresh();
             # clear it so the next turn launches a new session instead of reusing the old one.

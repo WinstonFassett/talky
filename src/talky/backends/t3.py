@@ -39,11 +39,13 @@ Barge-in and stopping (SWE-825)
 ``InterruptionFrame`` means "stop talking". In ``steer`` mode (default) the run carries on: the rest
 of the messages being read is shown but not spoken (``aggregated_by="muted"``), later messages are
 spoken, and what the user says next is sent at once so T3 steers (or queues) it. Nothing is emitted
-while the user is still speaking. In ``interrupt`` mode the run Talky is reading is also interrupted.
+while the user is still speaking. In ``interrupt`` mode the run Talky started is interrupted and the
+words start a new one. That happens when the words arrive, never on sound alone, so a cough does nothing.
 
 Cancelling work is explicit: saying "stop" (or "cancel"), or the composer's cancel button, interrupts
-the active run with ``holdQueue`` (what T3's own Stop does) and drops what Talky had queued. "Stop talking" and friends only silence, and a bare "mm-hm" during a run is not
-forwarded (a steer makes T3 move a running command to the background).
+the active run with ``holdQueue`` (what T3's own Stop does) and drops what Talky had queued. "Stop
+talking" and friends only silence, and a bare "mm-hm" during a run is not forwarded (a steer makes T3
+move a running command to the background).
 """
 
 import asyncio
@@ -88,7 +90,7 @@ _ACTIVE = {"preparing", "starting", "running", "waiting"}
 MAX_HOLD = 30.0
 
 # Whole utterances only: "stop the server" is a request for the agent, not a command to Talky.
-_STOP_WORK = {"stop", "stop stop", "stop it", "stop that", "stop working", "stop the work", "stop the run",
+_STOP_WORK = {"stop", "stop it", "stop that", "stop working", "stop the work", "stop the run",
               "cancel", "cancel that", "cancel it", "abort"}
 _STOP_SPEECH = {"stop talking", "stop speaking", "be quiet", "quiet", "shut up", "shush", "shh", "hush"}
 # Compared with repeated letters squeezed, so any length of "mmhmm" matches.
@@ -96,8 +98,9 @@ _HUMS = {"m", "hm", "mhm", "m hm", "uh huh", "uhuh"}
 
 
 def classify_utterance(text: str) -> Literal["stop_work", "stop_speech", "hum", "message"]:
-    words = re.sub(r"[^a-z]+", " ", text.lower()).split()
-    while words and words[0] in ("ok", "okay", "hey", "please"):
+    words = re.findall(r"\w+", text.lower())  # numbers and other alphabets count: "stop 2" is not "stop"
+    words = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]  # "stop, stop, stop"
+    while words and words[0] in ("ok", "okay", "hey", "please", "no"):
         words = words[1:]
     while words and words[-1] in ("please", "now"):
         words = words[:-1]
@@ -231,19 +234,12 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         self._speaking_since: Optional[float] = None  # the user is talking: emit nothing
         self._reply_open = False  # a turn's response is open
         self._cue_task: Optional[asyncio.Task] = None
-        self._just_interrupted = False  # interrupt mode already stopped the run; a following "stop" is done
         # Reply state shared by turns and the thread watcher (WIN-605): what was already sent per item.
         self._emitted: dict[str, int] = {}  # message id -> chars already sent
         self._thought: dict[str, str] = {}  # reasoning item id -> text already sent
         self._ran: set[str] = set()  # command_execution item ids already announced
         self._ended: set[str] = set()  # ... and already closed with tool_end
         self._handled: set[str] = set()  # run ids fully read (or muted by a barge-in)
-        # SWE-729: whether the current turn's message has reached T3 yet. A barge-in
-        # must never cancel the in-flight dispatch — that silently lost what the user
-        # said. When it lands before the send, ``_barge_pending`` is set instead and
-        # ``_run_turn`` interrupts the run the send creates right after it completes.
-        self._dispatched = False
-        self._barge_pending = False
         self._watch_enabled = False  # set by start(): the watcher lives with a started service
         self._watch_task: Optional[asyncio.Task] = None
         self._watch_dirty = asyncio.Event()
@@ -337,10 +333,10 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             if not turn.left:
                 self._thread_id = res["threadId"]
             return res["threadId"], set()
-        before = await self._client.thread_projection(target)
-        # Skip runs already read; an unfinished one nobody read yet (a wakeup reply) is read here too.
-        known = self._handled | {r["id"] for r in before["runs"] if r["status"] in _TERMINAL}
-        async with self._send_lock:
+        async with self._send_lock:  # behind any stop, so the run it ended is history here
+            before = await self._client.thread_projection(target)
+            # Skip runs already read; an unfinished one nobody read yet (a wakeup reply) is read here too.
+            known = self._handled | {r["id"] for r in before["runs"] if r["status"] in _TERMINAL}
             self._remember_sent(await self._client.send_message(target, text))
         return target, known
 
@@ -370,15 +366,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             turn.thread_id = thread_id  # not self._thread_id: the chat may have been switched meanwhile
             turn.sent.set()
             if turn.left:  # delivered; say nothing, and touch no state of whatever came after
-                await self._mute_dispatch_runs(thread_id)
-                return
-            self._dispatched = True
-            if self._barge_pending:
-                # A barge-in landed while the message was still being sent (SWE-729):
-                # it reached T3, but the user has moved on — stop the run it created
-                # and never read or speak its reply.
-                self._barge_pending = False
-                await self._stop_thread()
                 await self._mute_dispatch_runs(thread_id)
                 return
 
@@ -660,7 +647,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         if self._reply_open:
             self._reply_open = False
             asyncio.ensure_future(self.push_frame(LLMFullResponseEndFrame()))
-        if self._dispatched:
+        if self._turn.sent.is_set():
             task.cancel()
         else:
             self._tasks.add(task)  # shutdown still cancels it
@@ -681,8 +668,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         if self._watch_open:  # a typed turn over a watcher reply: that reply's run is read by the turn now
             self._watch_open.clear()
             asyncio.ensure_future(self.push_frame(LLMFullResponseEndFrame()))
-        self._dispatched = False
-        self._barge_pending = False
         self._turn = _Turn(target=self._thread_id)
         self._turn_task = asyncio.create_task(self._run_turn(text))
         # A task cancelled before its first step runs no ``finally``: release anyone waiting here too.
@@ -696,14 +681,6 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             await event_bus.emit("backendError", {"profile": "t3", "message": message})
         except Exception:
             pass
-
-    async def _stop_thread(self) -> None:
-        if not self._client or not self._thread_id:
-            return
-        try:
-            await self._client.interrupt(self._thread_id)
-        except Exception as e:
-            logger.warning(f"t3 interrupt failed: {e}")
 
     # --- Barge-in, steering, stopping (SWE-825) ---
 
@@ -720,38 +697,39 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         return self._turn_running() or bool(self._watch_open) or bool(self._own_runs - self._handled)
 
     async def _barge_in(self) -> None:
-        interrupting = self._steer_mode == "interrupt"
+        """Silence only, in both modes: a sound is not yet words, and may be a cough."""
         self._muted |= set(self._emitted)  # whatever is being read is not picked up again
-        task = self._turn_task if self._turn_running() else None
-        if interrupting:
-            own_unfinished = bool(self._own_runs - self._handled)
-            stop = own_unfinished
-            if task:
-                if self._dispatched:
-                    task.cancel()
-                    stop = True
-                else:
-                    # Cancelling here would silently lose what the user said (SWE-729):
-                    # let the send finish; _run_turn interrupts the run it creates.
-                    self._barge_pending = True
-            if self._watch_open:
-                self._watch_open.clear()
-                await self.push_frame(LLMFullResponseEndFrame())
-            await self._close_reply()
-            if stop:
-                self._own_runs.clear()  # dealt with: a later cough must not interrupt someone else's run
-                self._just_interrupted = True
-                await self._stop_thread()
-            return
-        # steer: silence only. Close the open response so what comes next is a new bubble.
+        # Close the open response so what comes next is a new bubble.
         if self._watch_open:
             self._watch_open.clear()
             await self.push_frame(LLMFullResponseEndFrame())
         await self._close_reply()
-        if task and self._dispatched:
+        if self._turn_running() and self._turn.sent.is_set():
             if self._cue_task:
                 self._cue_task.cancel()
             self._cue_task = asyncio.create_task(self._resume_cue())
+
+    async def _cut(self, turn: _Turn, task: Optional[asyncio.Task]) -> None:
+        """Interrupt mode: words arrived while work Talky started is going on, so end that work.
+
+        The words are already queued (or starting) as their own turn, which sends after this.
+        """
+        if task:
+            await turn.sent.wait()  # never cancel a send: that loses what was said (SWE-729)
+            if turn is not self._turn or turn.left or task.done():
+                return  # it ended by itself, or the chat was left
+        thread_id = turn.thread_id if task else self._thread_id
+        if not self._client or not thread_id:
+            return
+        if task:
+            task.cancel()  # before the interrupt: the rest of that reply must not be spoken
+        try:
+            async with self._send_lock:  # taken before the next turn can reach its send
+                self._handled |= self._own_runs
+                await self._client.interrupt(thread_id)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"t3 interrupt failed: {e!r}")
+            await self._emit_backend_error("T3 did not stop — stop it in the T3 app")
 
     async def _steer(self, text: str, turn: _Turn) -> None:
         """Send a follow-up into the running turn; T3 steers the active run, or queues behind it."""
@@ -787,9 +765,10 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         """Explicit stop of the bound thread's work."""
         turn = self._turn
         task = self._turn_task if self._turn_running() else None  # not one started while we wait
+        bound = self._thread_id  # the chat it was said in; it may be switched while we wait
         if task:
             await turn.sent.wait()
-        thread_id = self._thread_id
+        thread_id = (turn.thread_id if task else None) or bound
         if not self._client or not thread_id:
             return "nothing"
         try:
@@ -817,9 +796,11 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             await self._emit_backend_error("T3 did not stop — stop it in the T3 app")
             return "failed"
         self._handled |= active | set(ours)
-        self._queued.clear()
         if task:
             task.cancel()
+        if thread_id != self._thread_id:
+            return "stopped"  # the queue and the open replies belong to the chat now bound
+        self._queued.clear()
         if self._watch_open:
             self._watch_open.clear()
             await self.push_frame(LLMFullResponseEndFrame())
@@ -828,19 +809,23 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
 
     async def _stop_or_send(self, text: str) -> None:
         """A spoken "stop": cancel the work, or treat it as a normal message if there is none."""
+        bound = self._thread_id
         result = await self.stop_work()
-        if result == "nothing" and not self._just_interrupted:
+        if bound and bound != self._thread_id and result != "failed":
+            return  # another chat is open now: nothing to say or send there
+        if result == "nothing":
             self._submit(text)
             return
-        self._just_interrupted = False
         await self.push_frame(LLMFullResponseStartFrame())
         await self.push_frame(TextFrame("T3 did not stop." if result == "failed" else "Stopped."))
         await self.push_frame(LLMFullResponseEndFrame())
 
     def _submit(self, text: str) -> None:
         text = self._consume_preamble(text)
-        self._just_interrupted = False
-        if not self._turn_running():
+        running = self._turn_running()
+        if self._steer_mode == "interrupt" and (running or self._own_runs - self._handled):
+            self._spawn(self._cut(self._turn, self._turn_task if running else None))
+        if not running:
             self._start_turn(text)
         elif self._steer_mode == "steer":
             self._spawn(self._steer(text, self._turn))

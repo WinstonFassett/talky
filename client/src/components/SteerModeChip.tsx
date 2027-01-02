@@ -9,8 +9,8 @@ interface Props {
 }
 
 // Subtle barge-in chip — sits inside the input area.
-// Click to toggle between steer (talking over a reply silences it; the work
-// carries on and your words steer it) and interrupt (it stops the run too).
+// Click to toggle between steer (your words are added to the work in progress)
+// and interrupt (your words stop it and start over).
 export const SteerModeChip = ({ activeProfile }: Props) => {
   const [mode, setMode] = useState<SteerMode>('steer');
   const [switching, setSwitching] = useState(false);
@@ -56,8 +56,8 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
 
   const title =
     mode === 'steer'
-      ? 'Talking over it silences speech; the work continues. Click for interrupt.'
-      : 'Talking over it stops the run. Click for steer.';
+      ? 'What you say is added to the work in progress. Click for interrupt.'
+      : 'What you say stops the work and starts over. Click for steer.';
 
   return (
     <button

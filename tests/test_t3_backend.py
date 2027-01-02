@@ -580,18 +580,15 @@ async def test_barge_in_before_dispatch_does_not_drop_the_message():
     svc = T3LLMService(poll_interval=0, resume="t-x")
     svc._client = client  # type: ignore[assignment]
     svc.set_steer_mode("interrupt")
-    frames = await _collect(svc)
+    await _collect(svc)
     await svc.process_frame(UserTurnTextFrame(text="one"), None)  # type: ignore[arg-type]
     await asyncio.sleep(0.05)  # let _run_turn reach send_message
-    assert not svc._dispatched
     await svc.process_frame(InterruptionFrame(), None)  # type: ignore[arg-type]
     gate.set()
-    while svc._turn_task and not svc._turn_task.done():
+    while svc._turn_running():
         await asyncio.sleep(0.02)
     assert client.sent == ["one"]  # the message still went out
-    assert client.interrupted == 1  # and the run it created was stopped
-    assert _response_frames(frames) == []  # its reply was never read or spoken
-    assert "r1" in svc._handled  # ... nor will the watcher speak it
+    assert client.interrupted == 0  # a sound alone stops nothing
 
 
 @pytest.mark.asyncio
