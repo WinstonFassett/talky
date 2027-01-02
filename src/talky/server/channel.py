@@ -68,7 +68,6 @@ app state. It owns:
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import os
 import sys
@@ -268,6 +267,7 @@ class VoiceChannel:
         self._convo_store = default_store()
         self._convo_session: Optional[ConvoSession] = None
         self._assistant_sink: Optional[ConvoAssistantTranscriptProcessor] = None
+        self.steer_mode = "steer"  # what talking over a reply does; "interrupt" also stops the run
         self._pending_resume: Optional[dict] = None
         # WIN-536: a turn that a previous daemon process died mid-way through.
         # Found at startup; replayed (with a turnResumed notice) once its convo
@@ -358,7 +358,7 @@ class VoiceChannel:
                 create_tts_service_from_config(
                     vp.tts_provider,
                     voice_id=vp.tts_voice,
-                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error"],
+                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error", "muted"],
                 )
                 logger.info(f"VoiceChannel: preloaded TTS model for {vp.tts_provider} ({vp.tts_voice})")
         except Exception as e:  # noqa: BLE001 — never block startup on a preload
@@ -674,6 +674,13 @@ class VoiceChannel:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: could not persist profile {profile_name!r}: {e}")
 
+    def set_steer_mode(self, mode: str) -> None:
+        """Barge-in mode for every Backend that has one, including those not built yet."""
+        self.steer_mode = mode
+        for svc in self._llm_services.values():
+            if hasattr(svc, "set_steer_mode"):
+                svc.set_steer_mode(mode)
+
     def _load_persisted_profile(self) -> Optional[str]:
         """The persisted Talky profile if it still exists, else None.
 
@@ -848,7 +855,10 @@ class VoiceChannel:
             )
             return None
         try:
-            return _instantiate_llm_backend(pm, backend_name, resume=resume)
+            svc = _instantiate_llm_backend(pm, backend_name, resume=resume)
+            if hasattr(svc, "set_steer_mode"):
+                svc.set_steer_mode(self.steer_mode)
+            return svc
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: skipping backend {backend_name!r}: {e}")
             self._backend_status[backend_name] = {
@@ -1279,6 +1289,21 @@ class VoiceChannel:
         # down. Duration of the cue plus a small buffer for transport latency.
         await asyncio.sleep(cue_duration_s() + 0.1)
 
+    @staticmethod
+    def _backend_of(profile_name: Optional[str]) -> Optional[str]:
+        from talky.shared.profile_manager import get_profile_manager
+
+        tp = get_profile_manager().get_talky_profile(profile_name) if profile_name else None
+        return (tp.llm_backend if tp and tp.llm_backend else None) or profile_name
+
+    async def stop_work(self) -> None:
+        """The user asked to cancel, not just silence: stop the Backend's run if it can outlive a barge-in."""
+        # Only the Backend being talked to: work left running on another one was not what they meant.
+        backend = self._backend_of(self._active_profile)
+        stop = getattr(self._llm_services.get(backend) if backend else None, "stop_work", None)
+        if callable(stop):
+            await stop()
+
     async def interrupt(self) -> bool:
         """Cancel in-flight/queued TTS without disconnecting.
 
@@ -1503,12 +1528,18 @@ class VoiceChannel:
         """Make the next turn start a fresh convo instead of continuing one."""
         self._pending_resume = None
         if self._convo_session is not None:
+            if self._assistant_sink is not None:
+                self._assistant_sink.fence()  # what was being said belongs to the chat being left
             self._convo_session.start_fresh()
             # A live-attachable backend (T3) keeps its native session id across start_fresh();
             # clear it so the next turn launches a new session instead of reusing the old one.
             live_svc = self._llm_services.get(self._convo_session.backend)
             if live_svc is not None and getattr(live_svc, "live_attach", False) and callable(getattr(live_svc, "set_resume", None)):
                 live_svc.set_resume(None)
+                # Also when nothing was bound yet: a first message may still be launching its thread.
+                abandon = getattr(live_svc, "abandon_turn", None)
+                if callable(abandon):
+                    abandon()
             # Backends that bind a session inside their bridge (Claude, Hermes; WIN-584) expose new_session().
             elif live_svc is not None and callable(getattr(live_svc, "new_session", None)):
                 live_svc.new_session()
@@ -1667,9 +1698,12 @@ class VoiceChannel:
                 # session (or none, so the next message starts a fresh one) and drop any
                 # queued preamble that was meant for the previous session.
                 native = plan["native_session_id"]
-                live_svc.set_resume(native)
-                if callable(getattr(live_svc, "set_history", None)):
-                    live_svc.set_history([] if native else plan["turns"])
+                # Re-opening the chat already in the call, before its thread id was saved,
+                # must not unbind it: that drops the reply and launches a second thread.
+                if native or plan["convo_id"] != self._convo_session.convo_id:
+                    live_svc.set_resume(native)
+                    if callable(getattr(live_svc, "set_history", None)):
+                        live_svc.set_history([] if native else plan["turns"])
             else:
                 self._apply_replay(live_svc, {**plan, "replay": True})
             self._leave_current_convo(plan["convo_id"])
@@ -2164,6 +2198,11 @@ class VoiceChannel:
                     msg_type = message.get("type")
             if msg_type == "interrupt":
                 logger.info("VoiceChannel: interrupt requested via app-message")
+                detail = data.get("d") if isinstance(data, dict) else None
+                if isinstance(detail, dict) and detail.get("cancel"):
+                    # Stop first, so an interrupt-mode barge-in can't let a queued run start in between;
+                    # but don't keep talking while a slow T3 answers.
+                    await asyncio.wait({asyncio.create_task(self.stop_work())}, timeout=1.0)
                 await self.interrupt()
 
         @transport.event_handler("on_client_disconnected")

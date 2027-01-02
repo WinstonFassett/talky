@@ -220,7 +220,13 @@ class T3Client:
         )
 
     async def send_message(self, thread_id: str, text: str) -> dict:
-        return await self.rpc(
+        """Send ``text``; returns the ``messageId`` used.
+
+        ``deliveryIntent: auto`` overrides ``dispatchMode``: with a run active, T3 steers
+        it if the provider can, else queues behind it (verified on T3 0.1.18).
+        """
+        message_id = str(uuid.uuid4())
+        await self.rpc(
             "orchestration.dispatchCommand",
             {
                 "type": "message.dispatch",
@@ -228,23 +234,42 @@ class T3Client:
                 "creationSource": "web",
                 "commandId": str(uuid.uuid4()),
                 "threadId": thread_id,
-                "messageId": str(uuid.uuid4()),
+                "messageId": message_id,
                 "text": text,
                 "attachments": [],
                 "deliveryIntent": "auto",
                 "dispatchMode": {"type": "start_immediately"},
             },
         )
+        return {"messageId": message_id}
 
-    async def interrupt(self, thread_id: str) -> None:
-        """Interrupt the thread's active run (the stop command is not accepted from clients)."""
+    async def interrupt(self, thread_id: str, *, hold_queue: bool = False) -> None:
+        """Interrupt the thread's active run.
+
+        T3 then starts whatever is queued behind it, unless ``hold_queue``: that is an explicit
+        stop, which also stops delegated tasks and leaves queued runs waiting.
+        """
         p = await self.thread_projection(thread_id)
-        active = [r for r in p["runs"] if r["status"] in ("preparing", "queued", "starting", "running", "waiting")]
+        active = [r for r in p["runs"]
+                  if r["status"] in ("preparing", "starting", "running", "waiting")]  # queued can't be interrupted
+        errors: list[T3Error] = []
         for r in active:
-            await self.rpc(
-                "orchestration.dispatchCommand",
-                {"type": "run.interrupt", "commandId": str(uuid.uuid4()), "threadId": thread_id, "runId": r["id"]},
-            )
+            command = {"type": "run.interrupt", "commandId": str(uuid.uuid4()), "threadId": thread_id, "runId": r["id"]}
+            if hold_queue:
+                command["holdQueue"] = True
+            try:
+                await self.rpc("orchestration.dispatchCommand", command)
+            except T3Error as e:  # e.g. a "waiting" run T3 calls not interruptible: still try the others
+                errors.append(e)
+        if errors and len(errors) == len(active):
+            raise errors[0]
+
+    async def cancel_queued(self, thread_id: str, run_id: str) -> None:
+        """Drop a run that is still waiting in T3's queue."""
+        await self.rpc(
+            "orchestration.dispatchCommand",
+            {"type": "queued-run.cancel", "commandId": str(uuid.uuid4()), "threadId": thread_id, "runId": run_id},
+        )
 
     async def thread_projection(self, thread_id: str) -> dict:
         return await self.rpc("orchestration.getThreadProjection", {"threadId": thread_id})

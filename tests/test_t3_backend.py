@@ -78,7 +78,8 @@ async def test_resume_attaches_to_existing_thread_and_sends():
     client = FakeClient()
     svc._client = client  # type: ignore[assignment]
     frames = await _collect(svc)
-    await svc._run_turn("follow up")
+    svc._start_turn("follow up")
+    await svc._turn_task
     assert client.sent == ["follow up"] and client.launched == []
     assert svc._session_id == "t-existing"
     assert isinstance(frames[-1], LLMFullResponseEndFrame)
@@ -157,6 +158,7 @@ async def test_second_turn_queues_instead_of_polling_in_parallel(monkeypatch):
     client = SlowClient()
     client._token = "tok"
     svc._client = client  # type: ignore[assignment]
+    svc.set_steer_mode("interrupt")  # steer mode sends at once instead (tests/test_t3_bargein.py)
     await _collect(svc)
     await svc.process_frame(UserTurnTextFrame(text="one"), None)  # type: ignore[arg-type]
     await svc.process_frame(UserTurnTextFrame(text="two"), None)  # type: ignore[arg-type]
@@ -477,7 +479,7 @@ async def _push(client, projection):
 
 
 def _texts(frames):
-    return "".join(f.text for f in frames if isinstance(f, TextFrame))
+    return "".join(f.text for f in frames if type(f) is TextFrame)  # not the shown-only subclass
 
 
 @pytest.mark.asyncio
@@ -577,18 +579,16 @@ async def test_barge_in_before_dispatch_does_not_drop_the_message():
     client = GatedClient()
     svc = T3LLMService(poll_interval=0, resume="t-x")
     svc._client = client  # type: ignore[assignment]
-    frames = await _collect(svc)
+    svc.set_steer_mode("interrupt")
+    await _collect(svc)
     await svc.process_frame(UserTurnTextFrame(text="one"), None)  # type: ignore[arg-type]
     await asyncio.sleep(0.05)  # let _run_turn reach send_message
-    assert not svc._dispatched
     await svc.process_frame(InterruptionFrame(), None)  # type: ignore[arg-type]
     gate.set()
-    while svc._turn_task and not svc._turn_task.done():
+    while svc._turn_running():
         await asyncio.sleep(0.02)
     assert client.sent == ["one"]  # the message still went out
-    assert client.interrupted == 1  # and the run it created was stopped
-    assert _response_frames(frames) == []  # its reply was never read or spoken
-    assert "r1" in svc._handled  # ... nor will the watcher speak it
+    assert client.interrupted == 0  # a sound alone stops nothing
 
 
 @pytest.mark.asyncio
@@ -608,6 +608,7 @@ async def test_barge_in_keeps_queued_turns():
     client = RunningClient()
     svc = T3LLMService(poll_interval=0, resume="t-x")
     svc._client = client  # type: ignore[assignment]
+    svc.set_steer_mode("interrupt")
     await _collect(svc)
     await svc.process_frame(UserTurnTextFrame(text="one"), None)  # type: ignore[arg-type]
     await svc.process_frame(UserTurnTextFrame(text="two"), None)  # type: ignore[arg-type]
@@ -615,7 +616,7 @@ async def test_barge_in_keeps_queued_turns():
     await svc.process_frame(InterruptionFrame(), None)  # type: ignore[arg-type]
     assert list(svc._queued) == ["two"]  # the finalized turn survives the barge-in
     client.release.set()
-    while svc._turn_task and not svc._turn_task.done():
+    while svc._turn_task or svc._queued:  # a finished task starts the next one from its done callback
         await asyncio.sleep(0.02)
     assert client.sent == ["one", "two"]
 
@@ -644,7 +645,8 @@ async def test_dispatch_timeout_resets_the_socket_and_reports():
         errors.append(message)
 
     svc._emit_backend_error = record_error  # type: ignore[method-assign]
-    await svc._run_turn("hi")
+    svc._start_turn("hi")
+    await svc._turn_task
     assert client.reset
     assert errors and "timed out" in errors[0]
     assert client.sent == []  # the send never completed; the user is told to repeat

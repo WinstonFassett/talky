@@ -1192,15 +1192,11 @@ def _build_webrtc_routes():
         return JSONResponse({"status": "ok"})
 
     async def handle_get_steer_mode(request: Request):  # noqa: ARG001
-        """GET /api/steer-mode — return active steer mode for hermes backend."""
-        from talky.backends.hermes import HermesLLMService
-        for svc in voice_channel._llm_services.values():  # noqa: SLF001
-            if isinstance(svc, HermesLLMService):
-                return JSONResponse({"mode": svc.get_steer_mode()})
-        return JSONResponse({"mode": "steer", "note": "hermes not active"})
+        """GET /api/steer-mode — the barge-in mode."""
+        return JSONResponse({"mode": voice_channel.steer_mode})
 
     async def handle_set_steer_mode(request: Request):
-        """POST /api/steer-mode — set steer mode on hermes backend."""
+        """POST /api/steer-mode — set the barge-in mode."""
         body: dict = {}
         try:
             body = await request.json() or {}
@@ -1213,19 +1209,9 @@ def _build_webrtc_routes():
                 status_code=400,
             )
 
-        from talky.backends.hermes import HermesLLMService
         from talky.server.event_bus import event_bus
 
-        updated = False
-        for svc in voice_channel._llm_services.values():  # noqa: SLF001
-            if isinstance(svc, HermesLLMService):
-                svc.set_steer_mode(mode)
-                updated = True
-                break
-
-        if not updated:
-            return JSONResponse({"error": "hermes backend not found"}, status_code=409)
-
+        voice_channel.set_steer_mode(mode)
         asyncio.create_task(event_bus.emit("steerModeChanged", {"mode": mode}))
         return JSONResponse({"status": "ok", "mode": mode})
 
@@ -1300,14 +1286,7 @@ def _build_webrtc_routes():
             async with event_bus.subscribe() as queue:
                 # Send initial state as a synthetic event so clients
                 # don't need a separate REST call on connect.
-                from talky.backends.hermes import HermesLLMService
                 from talky.server.event_bus import Event
-                hermes_steer_mode = "steer"
-                for _svc in voice_channel._llm_services.values():  # noqa: SLF001
-                    if isinstance(_svc, HermesLLMService):
-                        hermes_steer_mode = _svc.get_steer_mode()
-                        break
-
                 from talky.server.readiness import readiness as _readiness
                 init = Event(
                     type="init",
@@ -1315,7 +1294,7 @@ def _build_webrtc_routes():
                         "profiles": voice_channel.profiles_info(),
                         "voices": voice_channel.voices_info(),
                         "live": voice_channel.is_live(),
-                        "steerMode": hermes_steer_mode,
+                        "steerMode": voice_channel.steer_mode,
                         "ready": _readiness.is_ready(),
                         "readinessTasks": _readiness.open_tasks(),
                         # Backend Status per backend — see UBIQUITOUS_LANGUAGE.md.

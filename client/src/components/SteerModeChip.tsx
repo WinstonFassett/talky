@@ -4,7 +4,7 @@ import { useDaemonEvent } from '../lib/daemonEvents';
 type SteerMode = 'steer' | 'interrupt';
 
 interface Props {
-  /** Only render when active profile is hermes. */
+  /** Only render for profiles with a steer/interrupt setting. */
   activeProfile: string;
 }
 
@@ -15,7 +15,7 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
   const [mode, setMode] = useState<SteerMode>('steer');
   const [switching, setSwitching] = useState(false);
 
-  const isHermes = activeProfile === 'hermes';
+  const supported = activeProfile === 'hermes' || activeProfile === 't3';
 
   useDaemonEvent('init', (data: { steerMode?: SteerMode }) => {
     if (data?.steerMode) setMode(data.steerMode);
@@ -24,7 +24,7 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
     if (data?.mode) setMode(data.mode);
   });
 
-  if (!isHermes) return null;
+  if (!supported) return null;
 
   const toggle = async () => {
     if (switching) return;

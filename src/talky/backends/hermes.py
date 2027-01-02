@@ -353,9 +353,6 @@ class HermesLLMService(HistoryPreambleMixin, LLMService):
     def set_steer_mode(self, mode: Literal["steer", "interrupt"]) -> None:
         self._steer_mode = mode
 
-    def get_steer_mode(self) -> Literal["steer", "interrupt"]:
-        return self._steer_mode
-
     @property
     def session_id(self) -> Optional[str]:
         agent = getattr(self._bridge, "_agent", None)
