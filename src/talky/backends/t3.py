@@ -324,7 +324,14 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
         c = self._client
         turn = self._turn
         self._reply_open = False
-        self._cue_task = asyncio.create_task(self._working_cue(lambda: self._reply_open))
+        heard = False  # has T3 produced anything to show or say
+
+        async def reply() -> None:
+            nonlocal heard
+            heard = True
+            await self._open_reply()
+
+        self._cue_task = asyncio.create_task(self._working_cue(lambda: heard))
         try:
             try:
                 c._token = await asyncio.to_thread(self._load_token)  # noqa: SLF001 — picks up a refreshed session
@@ -356,7 +363,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 self._own_runs |= run_ids
                 if self._holding():
                     continue  # the user is talking; read it once they are done
-                await self._emit_runs(p, run_ids, self._open_reply)
+                await self._emit_runs(p, run_ids, reply)
                 if self._sending or sends != self._sends:
                     continue  # a follow-up may not be in this read yet
                 if run_ids and all(r["id"] in self._handled or r["status"] in _TERMINAL for r in runs):
@@ -565,6 +572,7 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
                 if self._holding():
                     await asyncio.sleep(CUE_DELAY)
                     continue
+                await self._open_reply()  # the client only offers Esc and stop while a reply is open
                 await self.push_frame(
                     AggregatedTextFrame(text="⏳ T3 is working…" if first else "⏳ still working…", aggregated_by="info")
                 )
@@ -724,12 +732,16 @@ class T3LLMService(HistoryPreambleMixin, LLMService):
             return
         try:
             async with self._send_lock:
-                p = await self._client.thread_projection(thread_id)
-                active = {r["id"] for r in p["runs"] if r["status"] in _ACTIVE}
-                ours = [
-                    r["id"] for r in p["runs"]
-                    if r["status"] == "queued" and r.get("userMessageId") in self._sent_ids
-                ]
+                for _ in range(20):  # T3 can take a moment to create the run of a message just sent
+                    p = await self._client.thread_projection(thread_id)
+                    active = {r["id"] for r in p["runs"] if r["status"] in _ACTIVE}
+                    ours = [
+                        r["id"] for r in p["runs"]
+                        if r["status"] == "queued" and r.get("userMessageId") in self._sent_ids
+                    ]
+                    if active or ours or not task or task.done():
+                        break
+                    await asyncio.sleep(0.25)
                 if not active and not ours:
                     return
                 uncancelled = None

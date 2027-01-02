@@ -197,6 +197,34 @@ async def test_cancel_stops_the_work(mode):
 
 
 @pytest.mark.asyncio
+async def test_cancel_before_t3_has_made_the_run_still_cancels_it():
+    svc, thread, _ = await _service()
+    plain, reads = thread.thread_projection, 0
+
+    async def late(thread_id):
+        nonlocal reads
+        reads += 1
+        p = await plain(thread_id)
+        return p if reads > 5 else {**p, "runs": []}
+
+    thread.thread_projection = late  # type: ignore[method-assign]
+    await _say_to(svc, "go")
+    reads = 0
+    await svc.stop_work()
+    assert thread.stopped == 1 and thread.runs[0]["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_a_request_shows_as_running_before_t3_says_anything(monkeypatch):
+    monkeypatch.setattr(t3_mod, "CUE_DELAY", 0.01)
+    svc, thread, frames = await _service()
+    await _say_to(svc, "go")
+    assert any(isinstance(f, LLMFullResponseStartFrame) for f in frames)
+    await _done(svc, thread)
+    assert isinstance(frames[-1], LLMFullResponseEndFrame)
+
+
+@pytest.mark.asyncio
 async def test_stop_drops_what_talky_queued_but_not_messages_queued_elsewhere():
     svc, thread, _ = await _service()
     await _say_to(svc, "go")
