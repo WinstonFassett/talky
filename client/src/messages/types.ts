@@ -3,7 +3,7 @@
 // (approvals, structured tool results, etc.).
 
 export type TalkyPart =
-  | { kind: 'text'; spoken: string; unspoken: string; muted?: boolean }
+  | { kind: 'text'; spoken: string; unspoken: string }
   | { kind: 'thinking'; content: string }
   | { kind: 'tool_start'; content: string }
   | { kind: 'tool_end'; content: string }

@@ -68,7 +68,6 @@ app state. It owns:
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import os
 import sys
@@ -268,6 +267,7 @@ class VoiceChannel:
         self._convo_store = default_store()
         self._convo_session: Optional[ConvoSession] = None
         self._assistant_sink: Optional[ConvoAssistantTranscriptProcessor] = None
+        self.steer_mode = "steer"  # what talking over a reply does; "interrupt" also stops the run
         self._pending_resume: Optional[dict] = None
         # WIN-536: a turn that a previous daemon process died mid-way through.
         # Found at startup; replayed (with a turnResumed notice) once its convo
@@ -358,7 +358,7 @@ class VoiceChannel:
                 create_tts_service_from_config(
                     vp.tts_provider,
                     voice_id=vp.tts_voice,
-                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error", "muted"],
+                    skip_aggregator_types=["tool_start", "tool_end", "thinking", "info", "error"],
                 )
                 logger.info(f"VoiceChannel: preloaded TTS model for {vp.tts_provider} ({vp.tts_voice})")
         except Exception as e:  # noqa: BLE001 — never block startup on a preload
@@ -669,46 +669,17 @@ class VoiceChannel:
         try:
             path = self._state_path()
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({**self._read_state(), "active_profile": profile_name}))
+            tmp.write_text(json.dumps({"active_profile": profile_name}))
             tmp.replace(path)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: could not persist profile {profile_name!r}: {e}")
 
-    def _read_state(self) -> dict:
-        try:
-            data = json.loads(self._state_path().read_text())
-            return data if isinstance(data, dict) else {}
-        except Exception:  # noqa: BLE001 — missing or unreadable: start fresh
-            return {}
-
-    # ── barge-in mode (SWE-825) ─────────────────────────────────────────────
-
-    def steer_mode(self) -> str:
-        """"steer" (talking over a reply only silences it) or "interrupt" (it also stops the run)."""
-        return "interrupt" if self._read_state().get("steer_mode") == "interrupt" else "steer"
-
     def set_steer_mode(self, mode: str) -> None:
-        path = self._state_path()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**self._read_state(), "steer_mode": mode}))
-        tmp.replace(path)
+        """Barge-in mode for every Backend that has one, including those not built yet."""
+        self.steer_mode = mode
         for svc in self._llm_services.values():
             if hasattr(svc, "set_steer_mode"):
                 svc.set_steer_mode(mode)
-
-    def steer_mode_supported(self, profile_name: Optional[str] = None) -> bool:
-        """Does the profile's Backend (default: the active one) have a steer/interrupt setting?"""
-        from talky.shared.profile_manager import get_profile_manager
-
-        backend = self._backend_of(profile_name or self._active_profile)
-        entry = get_profile_manager().get_llm_backend(backend) if backend else None
-        if entry is None:
-            return False
-        try:
-            module, _, cls = entry.service_class.rpartition(".")
-            return hasattr(getattr(importlib.import_module(module), cls), "set_steer_mode")
-        except Exception:  # noqa: BLE001 — optional SDK not installed
-            return False
 
     def _load_persisted_profile(self) -> Optional[str]:
         """The persisted Talky profile if it still exists, else None.
@@ -886,7 +857,7 @@ class VoiceChannel:
         try:
             svc = _instantiate_llm_backend(pm, backend_name, resume=resume)
             if hasattr(svc, "set_steer_mode"):
-                svc.set_steer_mode(self.steer_mode())
+                svc.set_steer_mode(self.steer_mode)
             return svc
         except Exception as e:  # noqa: BLE001
             logger.warning(f"VoiceChannel: skipping backend {backend_name!r}: {e}")
@@ -1557,8 +1528,6 @@ class VoiceChannel:
         """Make the next turn start a fresh convo instead of continuing one."""
         self._pending_resume = None
         if self._convo_session is not None:
-            if self._assistant_sink is not None:
-                self._assistant_sink.fence()  # what was being said belongs to the chat being left
             self._convo_session.start_fresh()
             # A live-attachable backend (T3) keeps its native session id across start_fresh();
             # clear it so the next turn launches a new session instead of reusing the old one.

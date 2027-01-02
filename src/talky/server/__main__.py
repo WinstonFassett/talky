@@ -1191,17 +1191,12 @@ def _build_webrtc_routes():
         _emit_convo(convo_id, "deleted")
         return JSONResponse({"status": "ok"})
 
-    async def handle_get_steer_mode(request: Request):
-        """GET /api/steer-mode[?profile=] — the barge-in mode, and whether that profile's backend has one."""
-        return JSONResponse(
-            {
-                "mode": voice_channel.steer_mode(),
-                "supported": voice_channel.steer_mode_supported(request.query_params.get("profile")),
-            }
-        )
+    async def handle_get_steer_mode(request: Request):  # noqa: ARG001
+        """GET /api/steer-mode — the barge-in mode."""
+        return JSONResponse({"mode": voice_channel.steer_mode})
 
     async def handle_set_steer_mode(request: Request):
-        """POST /api/steer-mode — set the barge-in mode ("steer" or "interrupt"); persisted."""
+        """POST /api/steer-mode — set the barge-in mode."""
         body: dict = {}
         try:
             body = await request.json() or {}
@@ -1299,7 +1294,7 @@ def _build_webrtc_routes():
                         "profiles": voice_channel.profiles_info(),
                         "voices": voice_channel.voices_info(),
                         "live": voice_channel.is_live(),
-                        "steerMode": voice_channel.steer_mode(),
+                        "steerMode": voice_channel.steer_mode,
                         "ready": _readiness.is_ready(),
                         "readinessTasks": _readiness.open_tasks(),
                         # Backend Status per backend — see UBIQUITOUS_LANGUAGE.md.

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import argparse
 import io
 import json
@@ -619,22 +617,6 @@ def test_open_convo_switches_the_live_profile(channel, monkeypatch):
 
     assert switched == ["hermes"] and out["backend"] == "hermes"
     assert channel._convo_session.convo_id == rec.id
-
-
-def test_new_chat_keeps_the_half_said_reply_in_the_chat_being_left():
-    from talky.server.channel import VoiceChannel
-
-    channel = VoiceChannel.__new__(VoiceChannel)
-    calls: list[str] = []
-    channel._pending_resume = None
-    channel._llm_services = {}
-    channel._assistant_sink = SimpleNamespace(fence=lambda: calls.append("fence"))
-    channel._convo_session = SimpleNamespace(backend="t3", start_fresh=lambda: calls.append("fresh"))
-    channel._emit_convo_changed = lambda *a: None
-
-    channel.new_convo()
-
-    assert calls == ["fence", "fresh"]  # saved to the old chat before the new one starts
 
 
 def test_assistant_sink_fence_keeps_old_reply_out_of_the_next_chat(tmp_path):

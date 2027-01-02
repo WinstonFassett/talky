@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from loguru import logger
 from pipecat.frames.frames import (
-    AggregatedTextFrame,
     Frame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -46,7 +45,6 @@ class ConvoAssistantTranscriptProcessor(AssistantTranscriptProcessor):
         super().__init__(**kwargs)
         self._session = session
         self._fenced = False
-        self._muted = ""  # reply text the user talked over: never spoken, still part of the reply
 
         @self.event_handler("on_transcript_update")
         async def _persist(_processor, frame: TranscriptionUpdateFrame):  # noqa: ARG001
@@ -64,11 +62,6 @@ class ConvoAssistantTranscriptProcessor(AssistantTranscriptProcessor):
         self._fenced = True
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        if isinstance(frame, AggregatedTextFrame) and frame.aggregated_by == "muted":
-            if not self._fenced:
-                self._muted += frame.text
-        elif isinstance(frame, LLMFullResponseEndFrame):
-            self._save_muted()
         if self._fenced and isinstance(frame, (InterruptionFrame, LLMFullResponseStartFrame)):
             self._fenced = False
             self._current_assistant_text_parts = []
@@ -78,11 +71,6 @@ class ConvoAssistantTranscriptProcessor(AssistantTranscriptProcessor):
         if isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame)):
             self._session.mark_turn_complete()
         await super().process_frame(frame, direction)
-
-    def _save_muted(self) -> None:
-        if self._muted.strip():
-            self._session.append("assistant", self._muted.strip())
-        self._muted = ""
 
     def flush(self) -> None:
         """Persist whatever the bot had said so far; safe to call after teardown."""
@@ -95,4 +83,3 @@ class ConvoAssistantTranscriptProcessor(AssistantTranscriptProcessor):
         self._assistant_text_start_time = None
         if content and content.strip():
             self._session.append("assistant", content)
-        self._save_muted()

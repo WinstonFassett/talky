@@ -49,11 +49,6 @@ function adaptPart(part: ConversationMessagePart): TalkyPart | null {
     return { kind: 'error', content: stripEventEnvelope(partAsString(part)) };
   }
 
-  // Talked over (SWE-825): part of the reply, never spoken — shown like not-yet-spoken text.
-  if (agg === 'muted') {
-    return { kind: 'text', spoken: '', unspoken: partAsString(part), muted: true };
-  }
-
   // Default: text (karaoke-aware).
   const { spoken, unspoken } = splitPayload(part);
   if (!spoken && !unspoken) return null;
@@ -64,13 +59,7 @@ export function adaptMessage(msg: ConversationMessage, idx: number): TalkyMessag
   const parts: TalkyPart[] = [];
   for (const p of msg.parts) {
     const out = adaptPart(p);
-    if (!out) continue;
-    const last = parts[parts.length - 1];
-    // Muted text arrives in deltas; one block, or markdown breaks at every poll.
-    if (out.kind === 'text' && out.muted && last?.kind === 'text' && last.muted) {
-      // The kit puts one space before each later chunk; the daemon's deltas already carry their own.
-      last.unspoken += out.unspoken.replace(/^ /, '');
-    } else parts.push(out);
+    if (out) parts.push(out);
   }
   return {
     id: `${msg.createdAt}-${idx}`,

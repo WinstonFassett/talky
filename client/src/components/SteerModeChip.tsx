@@ -1,34 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useDaemonEvent } from '../lib/daemonEvents';
 
 type SteerMode = 'steer' | 'interrupt';
 
 interface Props {
-  /** Renders only if this profile's backend has a steer/interrupt setting. */
+  /** Only render for profiles with a steer/interrupt setting. */
   activeProfile: string;
 }
 
 // Subtle barge-in chip — sits inside the input area.
-// Click to toggle between steer (your words are added to the work in progress)
-// and interrupt (your words stop it and start over).
+// Click to toggle between steer (inject after current tool batch)
+// and interrupt (hard-stop immediately).
 export const SteerModeChip = ({ activeProfile }: Props) => {
   const [mode, setMode] = useState<SteerMode>('steer');
   const [switching, setSwitching] = useState(false);
 
-  const [supported, setSupported] = useState(false);
-
-  useEffect(() => {
-    let stale = false;
-    fetch(`/api/steer-mode?profile=${encodeURIComponent(activeProfile)}`)
-      .then((r) => r.json())
-      .then((d: { mode?: SteerMode; supported?: boolean }) => {
-        if (stale) return;
-        if (d.mode) setMode(d.mode);
-        setSupported(!!d.supported);
-      })
-      .catch(() => { if (!stale) setSupported(false); });
-    return () => { stale = true; };
-  }, [activeProfile]);
+  const supported = activeProfile === 'hermes' || activeProfile === 't3';
 
   useDaemonEvent('init', (data: { steerMode?: SteerMode }) => {
     if (data?.steerMode) setMode(data.steerMode);
@@ -56,13 +43,12 @@ export const SteerModeChip = ({ activeProfile }: Props) => {
 
   const title =
     mode === 'steer'
-      ? 'What you say is added to the work in progress. Click for interrupt.'
-      : 'What you say stops the work and starts over. Click for steer.';
+      ? 'Barge-in: gently steer mid-response — click to switch to interrupt'
+      : 'Barge-in: cut off immediately — click to switch to steer';
 
   return (
     <button
       onClick={toggle}
-      data-testid="steer-mode"
       title={title}
       disabled={switching}
       className="font-mono text-[10px] font-semibold tracking-widest uppercase transition-colors px-2 h-[26px] rounded shrink-0"
