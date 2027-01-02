@@ -91,7 +91,8 @@ MAX_HOLD = 30.0
 _STOP_WORK = {"stop", "stop stop", "stop it", "stop that", "stop working", "stop the work", "stop the run",
               "cancel", "cancel that", "cancel it", "abort"}
 _STOP_SPEECH = {"stop talking", "stop speaking", "be quiet", "quiet", "shut up", "shush", "shh", "hush"}
-_HUMS = {"mm", "mmm", "mhm", "mm hm", "mmhm", "mm hmm", "hmm", "uh huh", "uhhuh"}
+# Compared with repeated letters squeezed, so any length of "mmhmm" matches.
+_HUMS = {"m", "hm", "mhm", "m hm", "uh huh", "uhuh"}
 
 
 def classify_utterance(text: str) -> Literal["stop_work", "stop_speech", "hum", "message"]:
@@ -105,7 +106,7 @@ def classify_utterance(text: str) -> Literal["stop_work", "stop_speech", "hum", 
         return "stop_work"
     if said in _STOP_SPEECH:
         return "stop_speech"
-    return "hum" if said in _HUMS else "message"
+    return "hum" if re.sub(r"(.)\1+", r"\1", said) in _HUMS else "message"
 
 
 def _is_held(run: dict) -> bool:
