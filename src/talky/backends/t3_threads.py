@@ -323,14 +323,19 @@ def _ts(iso: Optional[str]) -> Optional[float]:
 
 
 def _missing_tail(stored: list, t3_msgs: list[dict]) -> list[dict]:
-    """T3 messages after the newest one matching a recent stored turn (role+text); [] if none match."""
+    """T3 messages after the newest one matching a recent stored turn (role+text).
+
+    If none match, the messages stamped later than the stored tail: the projection holds only a thread's
+    recent messages, so a Chat left long enough has no junction with it (SWE-743). Never used once a turn
+    matches: Talky stamps a user turn before T3 does, so the same words would be appended twice.
+    """
     if not stored:
         return t3_msgs
     for turn in reversed(stored[-4:]):
         for j in range(len(t3_msgs) - 1, -1, -1):
             if t3_msgs[j]["role"] == turn.role and t3_msgs[j]["text"] == turn.content.strip():
                 return t3_msgs[j + 1 :]
-    return []
+    return [m for m in t3_msgs if (ts := _ts(m.get("created_at"))) is not None and ts > stored[-1].timestamp]
 
 
 def _merge_gaps(stored: list, t3_msgs: list[dict]) -> Optional[list]:
@@ -369,30 +374,7 @@ async def _sync_with(store, convo_id: str, thread_id: str, c: T3Client, thread: 
         for m in tail:
             store.append_turn(convo_id, m["role"], m["text"], timestamp=_ts(m["created_at"]))
         added = len(tail)
-        if not tail:
-            added = _append_newer_than_tail(store, convo_id, stored, msgs)
     store.set_in_progress(convo_id, thread["status"] == "running")
-    return added
-
-
-def _append_newer_than_tail(store, convo_id: str, stored: list, t3_msgs: list[dict]) -> int:  # noqa: ANN001
-    """Append T3 messages strictly newer than the stored tail (compaction recovery, SWE-743).
-
-    ``_merge_gaps`` / ``_missing_tail`` find the junction between the stored transcript and
-    T3 by role+text. T3 compaction rewrites history, so the stored tail is gone from the
-    projection and no junction exists — yet messages whose ``created_at`` is newer than the
-    last stored turn are continuations of the same thread, not rewrites. Messages without a
-    parseable ``created_at`` are left alone.
-    """
-    if not stored or not t3_msgs:
-        return 0
-    last_ts = stored[-1].timestamp
-    added = 0
-    for m in t3_msgs:
-        ts = _ts(m.get("created_at"))
-        if ts is not None and ts > last_ts:
-            store.append_turn(convo_id, m["role"], m["text"], timestamp=ts)
-            added += 1
     return added
 
 
